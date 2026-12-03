@@ -1,28 +1,63 @@
-import os
+import logging
 
 from dotenv import load_dotenv
-from flask import Flask, abort, request
-from linebot.v3 import WebhookHandler
-from linebot.v3.exceptions import InvalidSignatureError
-from linebot.v3.messaging import (
+
+load_dotenv()  # 要在 import ai 之前執行，ai.py 載入時就會讀 GEMINI_API_KEY
+
+import os  # noqa: E402
+
+from flask import Flask, abort, request  # noqa: E402
+from linebot.v3 import WebhookHandler  # noqa: E402
+from linebot.v3.exceptions import InvalidSignatureError  # noqa: E402
+from linebot.v3.messaging import (  # noqa: E402
     ApiClient,
     Configuration,
     MessagingApi,
     ReplyMessageRequest,
+    ShowLoadingAnimationRequest,
     TextMessage,
 )
-from linebot.v3.webhooks import MessageEvent, TextMessageContent
+from linebot.v3.webhooks import FollowEvent, MessageEvent, TextMessageContent  # noqa: E402
 
-load_dotenv()  # 本機從 .env 讀金鑰；部署到雲端時改用平台的環境變數
+import ai  # noqa: E402
+import store  # noqa: E402
+
+logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
 configuration = Configuration(access_token=os.environ["LINE_CHANNEL_ACCESS_TOKEN"])
 handler = WebhookHandler(os.environ["LINE_CHANNEL_SECRET"])
+store.init_db()
+
+# ---- 固定回覆文字（不讓模型自由發揮）----
+WELCOME_TEXT = (
+    "嗨！我是健康小幫手，可以回答飲食、運動、睡眠、症狀等一般健康問題。\n\n"
+    "⚠️ 我提供的是一般健康資訊，不能取代醫師診斷；身體有緊急狀況請直接撥打 119。\n\n"
+    "輸入「清除紀錄」可以刪除你的對話紀錄。"
+)
+OFF_TOPIC_TEXT = (
+    "抱歉，我是健康小幫手，只能回答健康相關的問題，"
+    "例如飲食、運動、睡眠、身體症狀或該看哪一科。換個健康問題問我吧！"
+)
+EMERGENCY_TEXT = (
+    "你現在的狀況可能需要立即協助，請不要一個人承受。\n"
+    "・有立即危險或身體緊急狀況：請撥 119\n"
+    "・情緒很難受、想找人聊聊：1925 安心專線（24 小時）\n"
+    "・生命線 1995、張老師 1980\n"
+    "也可以先聯絡身邊信任的家人或朋友陪著你。"
+)
+BUSY_TEXT = "目前詢問的人比較多，請稍等一下再試一次。"
+ERROR_TEXT = "系統暫時出了點問題，請稍後再試一次。"
+CLEARED_TEXT = "已刪除你的對話紀錄。"
+
+# 明確的危機字眼直接回固定訊息，不經過模型（API 掛掉時也能運作）
+EMERGENCY_KEYWORDS = ["自殺", "想死", "不想活", "輕生", "自殘", "割腕", "跳樓", "結束生命"]
+CLEAR_COMMANDS = {"清除紀錄", "清除記錄"}
+LINE_TEXT_LIMIT = 4900  # LINE 單則文字上限 5000 字
 
 
 @app.route("/", methods=["GET"])
 def health():
-    # 用瀏覽器打開網址看到 alive，代表伺服器有在跑（也可用來喚醒休眠的主機）
     return "alive"
 
 
@@ -31,24 +66,76 @@ def callback():
     signature = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
     try:
-        handler.handle(body, signature)  # SDK 會自動驗證簽章
+        handler.handle(body, signature)
     except InvalidSignatureError:
         abort(400)
     return "OK"
 
 
+def reply(api, reply_token, text):
+    api.reply_message(
+        ReplyMessageRequest(
+            reply_token=reply_token,
+            messages=[TextMessage(text=text[:LINE_TEXT_LIMIT])],
+        )
+    )
+
+
+def show_loading(api, user_id):
+    # 讓使用者看到「輸入中」動畫；失敗也不影響主流程
+    try:
+        api.show_loading_animation(ShowLoadingAnimationRequest(chat_id=user_id, loading_seconds=20))
+    except Exception:
+        app.logger.warning("loading animation failed", exc_info=True)
+
+
+def build_reply(api, user_id, text):
+    if text in CLEAR_COMMANDS:
+        store.clear_history(user_id)
+        return CLEARED_TEXT
+
+    if any(k in text for k in EMERGENCY_KEYWORDS):
+        app.logger.info("user=%s category=emergency(keyword)", user_id)
+        return EMERGENCY_TEXT
+
+    show_loading(api, user_id)
+    try:
+        category, answer = ai.ask(store.get_history(user_id), text)
+    except ai.BusyError as e:
+        app.logger.warning("Gemini busy or quota exceeded: %s", e)
+        return BUSY_TEXT
+    except Exception:
+        app.logger.exception("Gemini call failed")
+        return ERROR_TEXT
+
+    app.logger.info("user=%s category=%s", user_id, category)
+    if category == "emergency":
+        return EMERGENCY_TEXT
+    if category == "off_topic":
+        return OFF_TOPIC_TEXT  # 不存進紀錄，避免干擾之後的對話
+    if not answer:
+        return ERROR_TEXT
+
+    store.add_exchange(user_id, text, answer)
+    return answer
+
+
 @handler.add(MessageEvent, message=TextMessageContent)
 def handle_text(event):
-    user_id = event.source.user_id  # 之後用來分隔每個人的對話紀錄
-    app.logger.info("user=%s text=%s", user_id, event.message.text)
+    if event.source.type != "user":
+        return  # 不支援群組／多人聊天室
 
+    user_id = event.source.user_id
+    text = event.message.text.strip()
     with ApiClient(configuration) as api_client:
-        MessagingApi(api_client).reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[TextMessage(text=event.message.text)],  # echo：原話回傳
-            )
-        )
+        api = MessagingApi(api_client)
+        reply(api, event.reply_token, build_reply(api, user_id, text))
+
+
+@handler.add(FollowEvent)
+def handle_follow(event):
+    with ApiClient(configuration) as api_client:
+        reply(MessagingApi(api_client), event.reply_token, WELCOME_TEXT)
 
 
 if __name__ == "__main__":
