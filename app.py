@@ -57,13 +57,15 @@ TOO_LONG_TEXT = "訊息有點長，請精簡到 {limit} 字以內再傳一次。
 
 MAX_INPUT_CHARS = 500  # 限制輸入長度，避免單則訊息吃掉大量 token
 
-# 每則回覆下方的快速按鈕（點了會直接送出 text）
-QUICK_REPLIES = [
+# 快速按鈕（點了會直接送出 text）
+# 健康回答：顯示 Gemini 依對話內容產生的延伸問題；其他情況：顯示這組預設按鈕
+DEFAULT_QUICK_REPLIES = [
     ("🥗 飲食建議", "怎麼吃比較健康？"),
     ("🏃 運動建議", "上班族適合什麼運動？"),
     ("😴 睡眠問題", "最近常失眠怎麼辦？"),
-    ("🗑 清除紀錄", "清除紀錄"),
 ]
+CLEAR_BUTTON = ("🗑 清除紀錄", "清除紀錄")
+QUICK_LABEL_LIMIT = 20  # LINE 按鈕文字上限 20 字
 
 # 明確的危機字眼直接回固定訊息，不經過模型（API 掛掉時也能運作）
 EMERGENCY_KEYWORDS = ["自殺", "想死", "不想活", "輕生", "自殘", "割腕", "跳樓", "結束生命"]
@@ -87,18 +89,23 @@ def callback():
     return "OK"
 
 
-QUICK_REPLY = QuickReply(
-    items=[QuickReplyItem(action=MessageAction(label=label, text=text)) for label, text in QUICK_REPLIES]
-)
-
-
-def reply(api, reply_token, text):
-    api.reply_message(
-        ReplyMessageRequest(
-            reply_token=reply_token,
-            messages=[TextMessage(text=text[:LINE_TEXT_LIMIT], quick_reply=QUICK_REPLY)],
-        )
+def make_quick_reply(suggestions):
+    if suggestions:
+        pairs = [(s[:QUICK_LABEL_LIMIT], s) for s in suggestions]
+    else:
+        pairs = list(DEFAULT_QUICK_REPLIES)
+    pairs.append(CLEAR_BUTTON)
+    return QuickReply(
+        items=[QuickReplyItem(action=MessageAction(label=label, text=text)) for label, text in pairs]
     )
+
+
+def reply(api, reply_token, text, suggestions=None, quick=True):
+    message = TextMessage(
+        text=text[:LINE_TEXT_LIMIT],
+        quick_reply=make_quick_reply(suggestions) if quick else None,
+    )
+    api.reply_message(ReplyMessageRequest(reply_token=reply_token, messages=[message]))
 
 
 def show_loading(api, user_id):
@@ -110,37 +117,38 @@ def show_loading(api, user_id):
 
 
 def build_reply(api, user_id, text):
+    """回傳 (回覆文字, 延伸問題清單或 None, 是否顯示快速按鈕)"""
     if text in CLEAR_COMMANDS:
         store.clear_history(user_id)
-        return CLEARED_TEXT
+        return CLEARED_TEXT, None, True
 
     if len(text) > MAX_INPUT_CHARS:
-        return TOO_LONG_TEXT.format(limit=MAX_INPUT_CHARS)
+        return TOO_LONG_TEXT.format(limit=MAX_INPUT_CHARS), None, True
 
     if any(k in text for k in EMERGENCY_KEYWORDS):
         app.logger.info("user=%s category=emergency(keyword)", user_id)
-        return EMERGENCY_TEXT
+        return EMERGENCY_TEXT, None, False  # 緊急訊息不放輕鬆的按鈕
 
     show_loading(api, user_id)
     try:
-        category, answer = ai.ask(store.get_history(user_id), text)
+        category, answer, suggestions = ai.ask(store.get_history(user_id), text)
     except ai.BusyError as e:
         app.logger.warning("Gemini busy or quota exceeded: %s", e)
-        return BUSY_TEXT
+        return BUSY_TEXT, None, True
     except Exception:
         app.logger.exception("Gemini call failed")
-        return ERROR_TEXT
+        return ERROR_TEXT, None, True
 
     app.logger.info("user=%s category=%s", user_id, category)
     if category == "emergency":
-        return EMERGENCY_TEXT
+        return EMERGENCY_TEXT, None, False
     if category == "off_topic":
-        return OFF_TOPIC_TEXT  # 不存進紀錄，避免干擾之後的對話
+        return OFF_TOPIC_TEXT, None, True  # 不存進紀錄，避免干擾之後的對話
     if not answer:
-        return ERROR_TEXT
+        return ERROR_TEXT, None, True
 
     store.add_exchange(user_id, text, answer)
-    return answer
+    return answer, suggestions, True
 
 
 @handler.add(MessageEvent, message=TextMessageContent)
@@ -152,7 +160,8 @@ def handle_text(event):
     text = event.message.text.strip()
     with ApiClient(configuration) as api_client:
         api = MessagingApi(api_client)
-        reply(api, event.reply_token, build_reply(api, user_id, text))
+        answer, suggestions, quick = build_reply(api, user_id, text)
+        reply(api, event.reply_token, answer, suggestions=suggestions, quick=quick)
 
 
 @handler.add(MessageEvent)
