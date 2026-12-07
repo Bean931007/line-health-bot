@@ -12,7 +12,10 @@ from linebot.v3.exceptions import InvalidSignatureError  # noqa: E402
 from linebot.v3.messaging import (  # noqa: E402
     ApiClient,
     Configuration,
+    MessageAction,
     MessagingApi,
+    QuickReply,
+    QuickReplyItem,
     ReplyMessageRequest,
     ShowLoadingAnimationRequest,
     TextMessage,
@@ -49,6 +52,18 @@ EMERGENCY_TEXT = (
 BUSY_TEXT = "目前詢問的人比較多，請稍等一下再試一次。"
 ERROR_TEXT = "系統暫時出了點問題，請稍後再試一次。"
 CLEARED_TEXT = "已刪除你的對話紀錄。"
+NON_TEXT_TEXT = "目前只看得懂文字訊息喔，請用文字描述你的健康問題。"
+TOO_LONG_TEXT = "訊息有點長，請精簡到 {limit} 字以內再傳一次。"
+
+MAX_INPUT_CHARS = 500  # 限制輸入長度，避免單則訊息吃掉大量 token
+
+# 每則回覆下方的快速按鈕（點了會直接送出 text）
+QUICK_REPLIES = [
+    ("🥗 飲食建議", "怎麼吃比較健康？"),
+    ("🏃 運動建議", "上班族適合什麼運動？"),
+    ("😴 睡眠問題", "最近常失眠怎麼辦？"),
+    ("🗑 清除紀錄", "清除紀錄"),
+]
 
 # 明確的危機字眼直接回固定訊息，不經過模型（API 掛掉時也能運作）
 EMERGENCY_KEYWORDS = ["自殺", "想死", "不想活", "輕生", "自殘", "割腕", "跳樓", "結束生命"]
@@ -72,11 +87,16 @@ def callback():
     return "OK"
 
 
+QUICK_REPLY = QuickReply(
+    items=[QuickReplyItem(action=MessageAction(label=label, text=text)) for label, text in QUICK_REPLIES]
+)
+
+
 def reply(api, reply_token, text):
     api.reply_message(
         ReplyMessageRequest(
             reply_token=reply_token,
-            messages=[TextMessage(text=text[:LINE_TEXT_LIMIT])],
+            messages=[TextMessage(text=text[:LINE_TEXT_LIMIT], quick_reply=QUICK_REPLY)],
         )
     )
 
@@ -93,6 +113,9 @@ def build_reply(api, user_id, text):
     if text in CLEAR_COMMANDS:
         store.clear_history(user_id)
         return CLEARED_TEXT
+
+    if len(text) > MAX_INPUT_CHARS:
+        return TOO_LONG_TEXT.format(limit=MAX_INPUT_CHARS)
 
     if any(k in text for k in EMERGENCY_KEYWORDS):
         app.logger.info("user=%s category=emergency(keyword)", user_id)
@@ -130,6 +153,15 @@ def handle_text(event):
     with ApiClient(configuration) as api_client:
         api = MessagingApi(api_client)
         reply(api, event.reply_token, build_reply(api, user_id, text))
+
+
+@handler.add(MessageEvent)
+def handle_other_message(event):
+    # 貼圖、圖片、語音等非文字訊息（文字訊息由 handle_text 處理）
+    if event.source.type != "user":
+        return
+    with ApiClient(configuration) as api_client:
+        reply(MessagingApi(api_client), event.reply_token, NON_TEXT_TEXT)
 
 
 @handler.add(FollowEvent)
