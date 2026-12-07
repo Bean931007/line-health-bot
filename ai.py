@@ -30,12 +30,18 @@ SYSTEM_PROMPT = """你是「健康小幫手」，一個在 LINE 上提供一般�
 - 提供一般性健康資訊，不做診斷、不開藥、不提供處方藥劑量。
 - 症狀持續、加重或令人擔心時，建議就醫並說明可以掛哪一科。
 - 不確定的事要說不確定，不要編造數據或研究。
-- category 為 off_topic 或 emergency 時，reply 填空字串。"""
+- category 為 off_topic 或 emergency 時，reply 填空字串。
+
+【延伸問題】（suggestions）
+- category 為 health 時，提供 3 個使用者接下來最可能想問的延伸問題，要緊扣這次的回答內容。
+- 用使用者的口吻寫成問句，每個 15 字以內，例如「要吃褪黑激素嗎？」「失眠要看哪一科？」。
+- category 為 off_topic 或 emergency 時，suggestions 給空陣列。"""
 
 
 class BotOutput(BaseModel):
     category: str  # health / off_topic / emergency
     reply: str
+    suggestions: list[str]  # 延伸問題，顯示成快速按鈕
 
 
 CONFIG = types.GenerateContentConfig(
@@ -67,8 +73,17 @@ def _generate(contents):
     raise BusyError(str(last_error)) from last_error
 
 
+def _clean_suggestions(items, limit=3, max_len=20):
+    result = []
+    for s in items or []:
+        s = (s or "").strip()
+        if s and len(s) <= max_len and s not in result:
+            result.append(s)
+    return result[:limit]
+
+
 def ask(history, user_text):
-    """history: [(role, content), ...]；回傳 (category, reply)。"""
+    """history: [(role, content), ...]；回傳 (category, reply, suggestions)。"""
     contents = [types.Content(role=role, parts=[types.Part(text=text)]) for role, text in history]
     contents.append(types.Content(role="user", parts=[types.Part(text=user_text)]))
 
@@ -87,4 +102,5 @@ def ask(history, user_text):
     category = data.category.strip().lower()
     if category not in VALID_CATEGORIES:
         category = "off_topic"
-    return category, data.reply.strip()
+    suggestions = _clean_suggestions(data.suggestions) if category == "health" else []
+    return category, data.reply.strip(), suggestions
